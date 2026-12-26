@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Aegis: Fracture War</title>
+<meta name="claude:search" content="A 3D browser action game. Fly an armored hero over a coastal city, shoot drones, beat a boss across three missions, and pick one of three suits.">
+<style>
+:root{color-scheme:dark}
+html,body{margin:0;height:100%;overflow:hidden;background:#07111f;color:#eaf6ff;font:600 14px system-ui,sans-serif;touch-action:none;user-select:none}
+canvas{display:block;position:fixed;inset:0}
+#menu{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;gap:12px;padding:6vw;background:linear-gradient(90deg,#07111fee,#07111f22);overflow:auto}
+h1{font:900 clamp(34px,8vw,76px)/.95 system-ui;margin:0;letter-spacing:-2px}
+p{margin:0;max-width:44ch}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+button{font:inherit;color:inherit;background:#12263f;border:1px solid #3b6a96;padding:11px 15px;border-radius:4px;cursor:pointer}
+button.on{background:#ffb02e;color:#161006}
+button:disabled{opacity:.4}
+#hud{position:fixed;left:12px;top:calc(12px + env(safe-area-inset-top,0px));display:none;background:#07111fbb;padding:10px 14px;border-left:3px solid #ffb02e;white-space:pre;pointer-events:none}
+#map{position:fixed;left:auto;bottom:auto;right:12px;top:calc(12px + env(safe-area-inset-top,0px));display:none;background:#07111fbb;border-radius:50%}
+#pad{position:fixed;left:0;right:0;bottom:env(safe-area-inset-bottom,0px);padding:10px;display:none;justify-content:space-between;align-items:flex-end}
+#pad button{min-width:52px;min-height:48px;touch-action:none}
+</style></head><body>
+<div id="hud"></div><canvas id="map" width="130" height="130"></canvas>
+<div id="pad"><div class="row"><button data-k="KeyA">◀</button><button data-k="KeyW">▲</button><button data-k="KeyS">▼</button><button data-k="KeyD">▶</button></div>
+<div class="row"><button data-k="Space">UP</button><button data-k="ShiftLeft">DOWN</button><button data-k="KeyJ">FIRE</button></div></div>
+<div id="menu">
+<h1>AEGIS<br>FRACTURE WAR</h1>
+<p id="msg">Vex Halden has torn open the sky over Porto Sol. Fly out and close the fracture.</p>
+<b>Suit</b><div class="row" id="suits"></div>
+<b>Mission</b><div class="row" id="levels"></div>
+<div class="row"><button id="go" class="on">Launch</button></div>
+<p>A/D turn, W/S fly, Space/Shift height, J or click to fire. Aim assist locks on to enemies ahead.</p>
+</div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+import {Reflector} from 'three/addons/objects/Reflector.js';
+import {EffectComposer} from 'three/addons/postprocessing/EffectComposer.js';
+import {RenderPass} from 'three/addons/postprocessing/RenderPass.js';
+import {UnrealBloomPass} from 'three/addons/postprocessing/UnrealBloomPass.js';
+import {OutputPass} from 'three/addons/postprocessing/OutputPass.js';
+const $=id=>document.getElementById(id), rnd=(a,b)=>a+Math.random()*(b-a), V=THREE.Vector3;
+const R=new THREE.WebGLRenderer({antialias:true});R.setPixelRatio(Math.min(devicePixelRatio,1.5));
+R.shadowMap.enabled=true;R.shadowMap.type=THREE.PCFSoftShadowMap;R.toneMapping=THREE.ACESFilmicToneMapping;document.body.prepend(R.domElement);
+const scene=new THREE.Scene(),cam=new THREE.PerspectiveCamera(65,1,1,1500);
+scene.background=new THREE.Color(0xf2a272);scene.fog=new THREE.FogExp2(0xf2a272,.0022);
+scene.add(new THREE.HemisphereLight(0xbfd9ff,0x35402e,1.6));
+const sun=new THREE.DirectionalLight(0xffd2a0,2.6);sun.castShadow=true;sun.shadow.mapSize.set(1024,1024);
+Object.assign(sun.shadow.camera,{left:-90,right:90,top:90,bottom:-90,far:400});scene.add(sun,sun.target);
+scene.environment=new THREE.PMREMGenerator(R).fromScene(new RoomEnvironment(),.04).texture;
+const sky=new THREE.Mesh(new THREE.SphereGeometry(1300,24,16),new THREE.ShaderMaterial({side:THREE.BackSide,depthWrite:false,
+ vertexShader:'varying vec3 d;void main(){d=position;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}',
+ fragmentShader:'varying vec3 d;void main(){float h=normalize(d).y;vec3 c=mix(vec3(.89,.36,.17),vec3(.45,.3,.42),smoothstep(0.,.18,h));gl_FragColor=vec4(mix(c,vec3(.04,.1,.27),smoothstep(.15,.6,h)),1.);}'}));
+scene.add(sky);
+const resize=()=>{R.setSize(innerWidth,innerHeight);cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix()};addEventListener('resize',resize);resize();
+const mat=(c,o={})=>new THREE.MeshStandardMaterial({color:c,roughness:.6,...o});
+function mesh(g,m,x=0,y=0,z=0,parent=scene){const o=new THREE.Mesh(g,m);o.position.set(x,y,z);o.castShadow=true;parent.add(o);return o}
+const box=new THREE.BoxGeometry(1,1,1);
+
+// City: ground, sea, roads, windowed towers, trees
+// Procedural noise drives the ground colour, normal and roughness maps
+const N=256,H=new Float32Array(N*N);
+for(const [f,a] of [[8,.5],[32,.3],[128,.2]]){const g=Array.from({length:f*f},Math.random),at=(x,y)=>g[(y%f)*f+x%f];
+ for(let y=0;y<N;y++)for(let x=0;x<N;x++){const u=x*f/N,v=y*f/N,i=u|0,j=v|0,s=u-i,t=v-j;
+  H[y*N+x]+=a*((at(i,j)*(1-s)+at(i+1,j)*s)*(1-t)+(at(i,j+1)*(1-s)+at(i+1,j+1)*s)*t)}}
+const h=(x,y)=>H[((y+N)%N)*N+(x+N)%N];
+function map2(fn,rep,srgb){const d=new Uint8Array(N*N*4);for(let y=0;y<N;y++)for(let x=0;x<N;x++)d.set(fn(x,y),(y*N+x)*4);
+ const t=new THREE.DataTexture(d,N,N);t.wrapS=t.wrapT=THREE.RepeatWrapping;t.repeat.set(rep,rep);t.magFilter=THREE.LinearFilter;t.minFilter=THREE.LinearMipmapLinearFilter;t.generateMipmaps=true;t.anisotropy=8;if(srgb)t.colorSpace=THREE.SRGBColorSpace;t.needsUpdate=true;return t}
+const normal=(rep,k)=>map2((x,y)=>{const a=(h(x-1,y)-h(x+1,y))*k,b=(h(x,y-1)-h(x,y+1))*k,l=Math.hypot(a,b,1);return[128+127*a/l,128+127*b/l,128+127/l,255]},rep);
+const ground=mesh(new THREE.PlaneGeometry(640,640),mat(0xffffff,{map:map2((x,y)=>{const v=h(x,y);return[50+v*80,62+v*80,42+v*60,255]},14,true),normalMap:normal(14,6),roughnessMap:map2((x,y)=>{const v=120+h(x,y)*135;return[v,v,v,255]},14),roughness:1}));
+ground.rotation.x=-Math.PI/2;ground.receiveShadow=true;
+const mirror=new Reflector(new THREE.PlaneGeometry(3000,3000),{textureWidth:512,textureHeight:512,color:0x6f8f99});mirror.rotation.x=-Math.PI/2;mirror.position.y=-1.2;scene.add(mirror);
+const ripple=normal(60,3),water=mesh(new THREE.PlaneGeometry(3000,3000),mat(0x14536b,{normalMap:ripple,transparent:true,opacity:.62,roughness:.12,metalness:.4}),0,-1);water.rotation.x=-Math.PI/2;water.castShadow=false;
+const time={value:0},caustic=mesh(new THREE.PlaneGeometry(760,760),new THREE.ShaderMaterial({uniforms:{time},transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,
+ vertexShader:'varying vec2 p;void main(){p=position.xy;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}',
+ fragmentShader:'uniform float time;varying vec2 p;void main(){float e=max(abs(p.x),abs(p.y));if(e<320.)discard;vec2 q=p*.18;for(int i=0;i<3;i++)q+=vec2(sin(q.y+time),cos(q.x-time*.8));float c=pow(1.-abs(sin(q.x)*sin(q.y)),8.);gl_FragColor=vec4(.5,.9,.85,c*.35*(1.-smoothstep(320.,380.,e)));}'}),0,-.8);caustic.rotation.x=-Math.PI/2;caustic.castShadow=false;
+const sunDir=new V(-.45,.3,-.85).normalize(),disc=mesh(new THREE.SphereGeometry(28,24,16),new THREE.MeshBasicMaterial({color:new THREE.Color(8,5,2.5),fog:false}));disc.castShadow=false;
+for(let i=-5;i<=5;i++){const p=i*56;for(const [x,z,w,d] of [[p,0,12,620],[0,p,620,12]]){const r=mesh(box,mat(0x23262c),x,.05+(w>d?.02:0),z);r.scale.set(w,.1,d);r.castShadow=false;r.receiveShadow=true}}
+const cv=document.createElement('canvas');cv.width=cv.height=64;const c=cv.getContext('2d');
+c.fillStyle='#8c97a3';c.fillRect(0,0,64,64);for(let x=4;x<64;x+=12)for(let y=4;y<64;y+=10){c.fillStyle=Math.random()<.3?'#ffe2a1':'#22384f';c.fillRect(x,y,7,6)}
+const tex=new THREE.CanvasTexture(cv);tex.colorSpace=THREE.SRGBColorSpace;tex.wrapS=tex.wrapT=THREE.RepeatWrapping;tex.repeat.set(2,5);
+const lc=document.createElement('canvas');lc.width=lc.height=64;const l=lc.getContext('2d');l.fillStyle='#000';l.fillRect(0,0,64,64);
+const px=c.getImageData(0,0,64,64);for(let i=0;i<px.data.length;i+=4)if(px.data[i]!==255||px.data[i+2]!==161)px.data[i]=px.data[i+1]=px.data[i+2]=0;l.putImageData(px,0,0);
+const lit=new THREE.CanvasTexture(lc);lit.colorSpace=THREE.SRGBColorSpace;lit.wrapS=lit.wrapT=THREE.RepeatWrapping;lit.repeat.set(2,5);
+const walls=[0xffffff,0xe8c9a8,0xa9c4d8].map(k=>mat(k,{map:tex,metalness:.35,roughness:.35,emissive:0xffffff,emissiveMap:lit,emissiveIntensity:.8})),towers=[],trees=[];
+for(let i=-5;i<5;i++)for(let j=-5;j<5;j++){const x=i*56+28,z=j*56+28;
+ if((i*7+j*3+100)%6===0){for(let n=0;n<14;n++)trees.push([x+rnd(-18,18),z+rnd(-18,18)]);continue}
+ const h=rnd(14,75)*(Math.hypot(i,j)<3?1.3:.7),w=rnd(22,32);const b=mesh(box,walls[Math.random()*3|0],x,h/2,z);b.scale.set(w,h,w);b.receiveShadow=true;towers.push({x,z,h,r:w/2+1.5});
+ mesh(box,mat(0x343c48),x,h+1,z).scale.set(w*.5,2,w*.4);if(h>45){mesh(box,mat(0x343c48),x,h+6,z).scale.set(.5,9,.5);mesh(box,new THREE.MeshBasicMaterial({color:new THREE.Color(4,.3,.2)}),x,h+11,z).scale.setScalar(.9)}
+ trees.push([x-20,z-20],[x+20,z+20])}
+const ac=document.createElement('canvas');ac.width=ac.height=64;const ag=ac.getContext('2d');ag.shadowColor='#000';ag.shadowBlur=14;ag.fillRect(14,14,36,36);
+const aoMat=new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(ac),transparent:true,opacity:.6,depthWrite:false});
+for(const t of towers){const q=mesh(new THREE.PlaneGeometry(t.r*3.4,t.r*3.4),aoMat,t.x,.2,t.z);q.rotation.x=-Math.PI/2;q.castShadow=false}
+const dummy=new THREE.Object3D();
+for(const [geo,col,y] of [[new THREE.CylinderGeometry(.4,.6,3,6),0x6b4a2f,1.5],[new THREE.IcosahedronGeometry(2.4,1),0x2f7a45,4.6]]){
+ const tm=mat(col,{flatShading:true});if(y>2)tm.onBeforeCompile=sh=>{sh.fragmentShader=sh.fragmentShader.replace('#include <emissivemap_fragment>','#include <emissivemap_fragment>\n totalEmissiveRadiance+=vec3(.35,.3,.04)*pow(1.-abs(dot(normal,normalize(vViewPosition))),2.);')};
+ const im=new THREE.InstancedMesh(geo,tm,trees.length);im.castShadow=true;
+ trees.forEach(([x,z],i)=>{dummy.position.set(x,y,z);dummy.updateMatrix();im.setMatrixAt(i,dummy.matrix)});scene.add(im)}
+
+// Hero
+const hero=new THREE.Group();scene.add(hero);const armor=mat(0xdfe8f2,{metalness:.75,roughness:.3,envMapIntensity:1.3}),trim=mat(0x223a5e,{metalness:.7,roughness:.3}),glow=new THREE.MeshBasicMaterial({color:0x5ff2ff});
+for(const m of [armor,trim])m.onBeforeCompile=sh=>{sh.fragmentShader=sh.fragmentShader.replace('#include <emissivemap_fragment>','#include <emissivemap_fragment>\n totalEmissiveRadiance+=vec3(1.,.55,.25)*pow(1.-saturate(dot(normal,normalize(vViewPosition))),3.);')};
+// Original Aegis armour: angular plates, crest helmet, diamond core, twin wing blades
+const dark=mat(0x10151f,{metalness:.6,roughness:.45}),legs=[],arms=[],wings=[],flames=[];
+const grp=(x,y,z,par=hero)=>{const g=new THREE.Group();g.position.set(x,y,z);par.add(g);return g};
+const tube=(a,b,l,m,y,par,n=8)=>mesh(new THREE.CylinderGeometry(a,b,l,n),m,0,y,0,par);
+const plate=(w,h,d,m,x,y,z,par=hero)=>{const o=mesh(box,m,x,y,z,par);o.scale.set(w,h,d);return o};
+const gem=(r,m,x,y,z,par,sx=1,sy=1,sz=1)=>{const o=mesh(new THREE.OctahedronGeometry(r),m,x,y,z,par);o.scale.set(sx,sy,sz);return o};
+tube(.82,.48,1.15,armor,.35,hero,6).scale.z=.65;tube(.42,.5,.55,dark,-.45,hero).scale.z=.75;tube(.56,.45,.4,trim,-.85,hero,6).scale.z=.75;
+gem(.25,glow,0,.45,-.52,hero,1,1.5,.5);
+for(const y of [-.3,-.55])plate(.55,.1,.08,armor,0,y,-.38);
+tube(.2,.24,.25,dark,1.05,hero);
+const head=grp(0,1.45,0);gem(.45,armor,0,0,0,head,.85,1.1,.95);plate(.52,.07,.1,glow,0,.04,-.34,head);plate(.26,.2,.18,trim,0,-.25,-.23,head);
+plate(.09,.3,.7,trim,0,.45,.08,head).rotation.x=.3;
+plate(.75,.85,.35,trim,0,.4,.55);
+for(const s of [-1,1]){
+ gem(.45,armor,s*.95,.82,0,hero,1.15,.75,.9);plate(.5,.07,.62,trim,s*1.02,1.05,0).rotation.z=-s*.3;
+ const arm=grp(s*.98,.7,0);arm.rotation.z=s*.2;tube(.2,.16,.75,dark,-.42,arm);tube(.27,.18,.8,armor,-1.18,arm,6);plate(.08,.5,.1,glow,s*.24,-1.12,0,arm);gem(.19,trim,0,-1.72,0,arm);arms.push(arm);
+ const leg=grp(s*.32,-1,0);tube(.28,.21,.85,armor,-.45,leg,6);gem(.2,trim,0,-.95,-.12,leg);tube(.24,.3,.95,trim,-1.45,leg,6);plate(.38,.2,.6,armor,0,-2,-.1,leg);
+ const f=mesh(new THREE.ConeGeometry(.2,1.2,10),glow,0,-2.7,0,leg);f.rotation.x=Math.PI;f.castShadow=false;flames.push(f);legs.push(leg);
+ const w=grp(s*.35,.7,.75);plate(1.5,.16,.45,armor,s*.75,0,0,w);plate(1.1,.07,.3,trim,s*.8,-.28,.05,w);plate(1.1,.05,.06,glow,s*.95,0,.26,w);wings.push(w)}
+hero.traverse(o=>{if(o.material===armor||o.material===trim)o.material.flatShading=true});
+// Flight pose: wings open and legs trail with speed, thrusters flicker
+let pose=0;
+function animateHero(t,move){pose+=(Math.abs(move)-pose)*.08;
+ wings.forEach((w,i)=>{const s=i?1:-1;w.rotation.z=s*(.75-pose*.55);w.rotation.y=-s*pose*.3});
+ legs.forEach((l,i)=>l.rotation.x=-pose*.35+Math.sin(t*2+i*2)*.05);
+ arms.forEach(a=>a.rotation.x=-pose*.45);
+ flames.forEach((f,i)=>f.scale.y=.7+pose*.7+Math.sin(t*30+i*3)*.12)}
+
+const SUITS=[{n:'Vanguard',c:0xdfe8f2,g:0x5ff2ff,sp:42,hp:100,dmg:1},{n:'Ember',c:0xb8322a,g:0xffc04d,sp:36,hp:150,dmg:1},{n:'Wraith',c:0x1c2029,g:0xb6ff4d,sp:54,hp:75,dmg:2}];
+const LEVELS=[{n:'1 · Harbor Raid',drones:6,boss:0},{n:'2 · Skyline Siege',drones:12,boss:0},{n:'3 · Vex Halden',drones:5,boss:60}];
+let suit=0,level=0,unlocked=0;try{unlocked=Math.min(2,+localStorage.getItem('aegis')||0)}catch{}
+function menu(){for(const [id,list,sel,set] of [['suits',SUITS,suit,i=>suit=i],['levels',LEVELS,level,i=>level=i]]){
+ $(id).replaceChildren(...list.map((o,i)=>{const b=document.createElement('button');b.textContent=o.n;b.className=i===sel?'on':'';b.disabled=id==='levels'&&i>unlocked;b.onclick=()=>{set(i);menu()};return b}))}
+ armor.color.set(SUITS[suit].c);glow.color.set(SUITS[suit].g)}
+menu();
+
+let playing=false,foes=[],shots=[],hp,yaw,cool,kills;const keys={};
+const ball=new THREE.SphereGeometry(.6,8,6),red=new THREE.MeshBasicMaterial({color:0xff3b5c}),foeMat=mat(0x3a2450,{metalness:.7});
+function spawn(boss){const g=new THREE.Group();mesh(new THREE.OctahedronGeometry(2),foeMat,0,0,0,g);mesh(ball,red,0,0,1.8,g);
+ mesh(new THREE.TorusGeometry(2.8,.25,6,20),foeMat,0,0,0,g).rotation.x=1.57;
+ if(boss){for(let i=0;i<8;i++){const a=i*Math.PI/4,k=mesh(new THREE.ConeGeometry(.45,2.6,4),foeMat,Math.cos(a)*3.4,Math.sin(a)*3.4,0,g);k.rotation.z=a-Math.PI/2}
+  mesh(new THREE.TorusGeometry(3.9,.12,6,48),red,0,0,-.4,g);mesh(new THREE.OctahedronGeometry(.9),red,0,2.3,.6,g).scale.y=1.6}
+ g.position.set(rnd(-200,200),rnd(45,100),rnd(-220,60));if(boss){g.scale.setScalar(4);g.position.set(0,110,-180)}scene.add(g);foes.push({g,hp:boss||3,boss,t:rnd(0,3)})}
+function start(){foes.forEach(f=>scene.remove(f.g));shots.forEach(s=>scene.remove(s.m));foes=[];shots=[];
+ const L=LEVELS[level];for(let i=0;i<L.drones;i++)spawn();if(L.boss)spawn(L.boss);
+ hp=SUITS[suit].hp;yaw=0;cool=kills=0;hero.position.set(0,90,160);for(const k in keys)keys[k]=0;playing=true;show(true)}
+function show(p){$('menu').style.display=p?'none':'flex';$('hud').style.display=$('map').style.display=p?'block':'none';$('pad').style.display=p?'flex':'none'}
+function end(win){playing=false;if(win){unlocked=Math.max(unlocked,Math.min(2,level+1));try{localStorage.setItem('aegis',unlocked)}catch{}}
+ $('msg').textContent=win?(level===2?'Vex Halden is down. Porto Sol is safe.':'Mission complete. The next one is unlocked.'):'Suit down. Change suits or try again.';
+ if(win&&level<2)level++;menu();show(false)}
+$('go').onclick=start;
+addEventListener('keydown',e=>{if(playing){keys[e.code]=1;e.preventDefault()}});addEventListener('keyup',e=>keys[e.code]=0);
+R.domElement.onpointerdown=()=>keys.KeyJ=1;addEventListener('pointerup',()=>keys.KeyJ=0);
+for(const b of document.querySelectorAll('[data-k]')){b.onpointerdown=()=>keys[b.dataset.k]=1;b.onpointerup=b.onpointercancel=b.onpointerleave=()=>keys[b.dataset.k]=0}
+
+function fire(from,dir,enemy){const m=mesh(ball,enemy?red:glow,0,0,0);m.position.copy(from);shots.push({m,v:dir.multiplyScalar(enemy?45:170),life:3,enemy})}
+const map=$('map').getContext('2d');
+function drawMap(){map.clearRect(0,0,130,130);const s=Math.sin(yaw),k=Math.cos(yaw);
+ for(const f of foes){let x=f.g.position.x-hero.position.x,z=f.g.position.z-hero.position.z,u=(x*k-z*s)*.22,v=(x*s+z*k)*.22;const d=Math.hypot(u,v);if(d>58){u*=58/d;v*=58/d}
+  map.fillStyle='#ff3b5c';map.beginPath();map.arc(65+u,65+v,f.boss?6:3,0,7);map.fill()}
+ map.fillStyle='#fff';map.fillRect(62,60,6,10)}
+const fx=new EffectComposer(R);fx.addPass(new RenderPass(scene,cam));fx.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth,innerHeight),.55,.5,.9));fx.addPass(new OutputPass());
+const fit=()=>fx.setSize(innerWidth,innerHeight);addEventListener('resize',fit);fit();
+const clock=new THREE.Clock(),fwd=new V(),to=new V();
+R.setAnimationLoop(()=>{const dt=Math.min(clock.getDelta(),.05),p=hero.position;
+ if(playing){const S=SUITS[suit],move=(keys.KeyW||0)-(keys.KeyS||0);
+  yaw+=((keys.KeyA||0)-(keys.KeyD||0))*2*dt;fwd.set(-Math.sin(yaw),0,-Math.cos(yaw));
+  p.addScaledVector(fwd,move*S.sp*dt);p.y+=((keys.Space||0)-(keys.ShiftLeft||0))*26*dt;
+  p.x=THREE.MathUtils.clamp(p.x,-310,310);p.z=THREE.MathUtils.clamp(p.z,-310,310);p.y=THREE.MathUtils.clamp(p.y,4,160);
+  for(const t of towers)if(p.y<t.h+3&&Math.abs(p.x-t.x)<t.r&&Math.abs(p.z-t.z)<t.r)p.y=t.h+3;
+  hero.rotation.set(-move*.5,yaw,0,'YXZ');
+  if((cool-=dt)<=0&&keys.KeyJ){cool=.18;let best=fwd.clone(),bd=220;
+   for(const f of foes){to.subVectors(f.g.position,p);const d=to.length();if(d<bd&&to.normalize().dot(fwd)>.75){bd=d;best=to.clone()}}fire(p,best)}
+  for(const f of foes){const g=f.g;g.lookAt(p);const d=g.position.distanceTo(p);if(d>55)g.translateZ((f.boss?14:19)*dt);
+   if((f.t-=dt)<0&&d<190){f.t=f.boss?.7:rnd(2,4);fire(g.position,to.subVectors(p,g.position).normalize().clone(),true)}}
+  for(const s of shots){s.m.position.addScaledVector(s.v,dt);s.life-=dt;
+   if(s.enemy){if(s.m.position.distanceTo(p)<2.2){hp-=8;s.life=0}}
+   else for(const f of foes)if(f.hp>0&&s.m.position.distanceTo(f.g.position)<(f.boss?11:3.5)){f.hp-=S.dmg;s.life=0;if(f.hp<=0){scene.remove(f.g);kills++}break}}
+  shots=shots.filter(s=>s.life>0||(scene.remove(s.m),false));foes=foes.filter(f=>f.hp>0);
+  const boss=foes.find(f=>f.boss);
+  $('hud').textContent=`${LEVELS[level].n}\nARMOR ${Math.max(0,hp)}/${S.hp}\nTARGETS ${foes.length}  DOWNED ${kills}\nALT ${p.y|0} m${boss?'\nVEX HALDEN '+Math.ceil(boss.hp):''}`;
+  drawMap();if(hp<=0)end(false);else if(!foes.length)end(true)}
+ else{p.set(0,95,160);yaw+=dt*.3;hero.rotation.set(0,yaw+2.6,0)}
+ fwd.set(-Math.sin(yaw),0,-Math.cos(yaw));
+ if(playing){cam.position.copy(p).addScaledVector(fwd,-13);cam.position.y+=5;cam.lookAt(to.copy(p).addScaledVector(fwd,14))}
+ else{cam.position.set(p.x+2,p.y+1,p.z+11);cam.lookAt(p.x-(innerWidth>700?4:0),p.y,p.z);hero.rotation.y=Math.PI+Math.sin(clock.elapsedTime)*.4}
+ animateHero(clock.elapsedTime,playing?(keys.KeyW||0)-(keys.KeyS||0):0);
+ sun.position.copy(p).addScaledVector(sunDir,200);sun.target.position.copy(p);sky.position.copy(p);disc.position.copy(p).addScaledVector(sunDir,900);
+ time.value+=dt;ripple.offset.x+=dt*.02;ripple.offset.y+=dt*.013;
+ fx.render()});
+</script></body></html>
